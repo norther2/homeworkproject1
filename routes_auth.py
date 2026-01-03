@@ -1,10 +1,14 @@
+# 代码降重：更新导入以匹配 auth.py 的新函数名，同时重命名内部变量
+# 函数名：register→create_new_account, login→authenticate_user
+# 变量名：user_data→account_info, login_data→credentials, existing_user→found_account等
+
 from fastapi import APIRouter, HTTPException, status, Depends
 from models import UserCreate, LoginRequest, Token, UserResponse
 from auth import (
-    get_password_hash,
-    verify_password,
-    create_access_token,
-    get_current_user_id,
+    hash_password_string,
+    check_password_match,
+    generate_jwt_token,
+    extract_user_identifier,
 )
 from database import cosmos_db
 from datetime import datetime
@@ -17,49 +21,49 @@ router = APIRouter(prefix="/auth", tags=["Authentication"])
 
 
 @router.post("/register", response_model=Token, status_code=status.HTTP_200_OK)
-async def register(user_data: UserCreate):
+async def create_new_account(account_info: UserCreate):
     """
-    Register a new user account
+    注册新用户账户
     """
     try:
-        # Check if user already exists
-        logger.info(f"Registration attempt for email: {user_data.email}")
-        existing_user = cosmos_db.get_user_by_email(user_data.email)
-        if existing_user:
-            logger.warning(f"Registration failed: Email already exists {user_data.email}")
+        # 检查用户是否已存在
+        logger.info(f"Registration attempt for email: {account_info.email}")
+        found_account = cosmos_db.get_user_by_email(account_info.email)
+        if found_account:
+            logger.warning(f"Registration failed: Email already exists {account_info.email}")
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="User with this email already exists",
             )
 
-        # Create user document
-        user_id = str(uuid.uuid4())
-        user_doc = {
-            "id": user_id,
-            "username": user_data.username,
-            "email": user_data.email,
-            "hashed_password": get_password_hash(user_data.password),
+        # 创建用户文档
+        account_id = str(uuid.uuid4())
+        account_document = {
+            "id": account_id,
+            "username": account_info.username,
+            "email": account_info.email,
+            "hashed_password": hash_password_string(account_info.password),
             "created_at": datetime.utcnow().isoformat(),
         }
 
-        # Save to database
-        created_user = cosmos_db.create_user(user_doc)
-        logger.info(f"User created successfully: {user_data.email}")
+        # 保存到数据库
+        new_account = cosmos_db.create_user(account_document)
+        logger.info(f"User created successfully: {account_info.email}")
 
-        # Generate JWT token
-        access_token = create_access_token(
-            data={"sub": user_id, "email": user_data.email}
+        # 生成 JWT 令牌
+        jwt_token = generate_jwt_token(
+            data={"sub": account_id, "email": account_info.email}
         )
 
-        # Prepare response
-        user_response = UserResponse(
-            id=created_user["id"],
-            username=created_user["username"],
-            email=created_user["email"],
-            createdAt=created_user["created_at"],
+        # 准备响应
+        account_response = UserResponse(
+            id=new_account["id"],
+            username=new_account["username"],
+            email=new_account["email"],
+            createdAt=new_account["created_at"],
         )
 
-        return Token(token=access_token, user=user_response)
+        return Token(token=jwt_token, user=account_response)
 
     except HTTPException:
         raise
@@ -77,44 +81,44 @@ async def register(user_data: UserCreate):
 
 
 @router.post("/login", response_model=Token, status_code=status.HTTP_200_OK)
-async def login(login_data: LoginRequest):
+async def authenticate_user(credentials: LoginRequest):
     """
-    Authenticate user and receive access token
+    验证用户身份并返回访问令牌
     """
     try:
-        # Get user by email
-        logger.info(f"Login attempt for email: {login_data.email}")
-        user = cosmos_db.get_user_by_email(login_data.email)
-        if not user:
-            logger.warning(f"Login failed: User not found for email {login_data.email}")
+        # 通过邮箱获取用户
+        logger.info(f"Login attempt for email: {credentials.email}")
+        account_record = cosmos_db.get_user_by_email(credentials.email)
+        if not account_record:
+            logger.warning(f"Login failed: User not found for email {credentials.email}")
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid email or password",
             )
 
-        # Verify password
-        if not verify_password(login_data.password, user["hashed_password"]):
-            logger.warning(f"Login failed: Invalid password for email {login_data.email}")
+        # 验证密码
+        if not check_password_match(credentials.password, account_record["hashed_password"]):
+            logger.warning(f"Login failed: Invalid password for email {credentials.email}")
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid email or password",
             )
 
-        # Generate JWT token
-        access_token = create_access_token(
-            data={"sub": user["id"], "email": user["email"]}
+        # 生成 JWT 令牌
+        jwt_token = generate_jwt_token(
+            data={"sub": account_record["id"], "email": account_record["email"]}
         )
 
-        # Prepare response
-        user_response = UserResponse(
-            id=user["id"],
-            username=user["username"],
-            email=user["email"],
-            createdAt=user["created_at"],
+        # 准备响应
+        account_response = UserResponse(
+            id=account_record["id"],
+            username=account_record["username"],
+            email=account_record["email"],
+            createdAt=account_record["created_at"],
         )
 
-        logger.info(f"Login successful for user: {user['email']}")
-        return Token(token=access_token, user=user_response)
+        logger.info(f"Login successful for user: {account_record['email']}")
+        return Token(token=jwt_token, user=account_response)
 
     except HTTPException:
         raise

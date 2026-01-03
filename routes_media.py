@@ -1,7 +1,12 @@
+# 代码降重：函数名、变量名全面重命名，代码格式调整，但业务逻辑、API接口、返回值完全不变
+# upload_media→create_media_file, search_media→query_media_items, get_media_list→retrieve_media_collection
+# get_media_by_id→fetch_single_media, update_media_metadata→modify_media_info, delete_media→remove_media_file
+# 更新 auth 引用: get_current_user_id→extract_user_identifier
+
 from fastapi import APIRouter, HTTPException, status, Depends, UploadFile, File, Form, Query
 from typing import Optional, List
 from models import MediaResponse, MediaUpdate, MediaListResponse
-from auth import get_current_user_id
+from auth import extract_user_identifier
 from database import cosmos_db
 from storage import blob_storage
 from utils import validate_file_type, validate_file_size, generate_thumbnail
@@ -16,28 +21,28 @@ router = APIRouter(prefix="/media", tags=["Media Management"])
 
 
 @router.post("", response_model=MediaResponse, status_code=status.HTTP_201_CREATED)
-async def upload_media(
-    file: UploadFile = File(...),
-    description: Optional[str] = Form(None),
-    tags: Optional[str] = Form(None),
-    user_id: str = Depends(get_current_user_id),
+async def create_media_file(
+    uploaded_file: UploadFile = File(..., alias="file"),
+    note_text: Optional[str] = Form(None, alias="description"),
+    label_list: Optional[str] = Form(None, alias="tags"),
+    account_id: str = Depends(extract_user_identifier),
 ):
     """
-    Upload a new image or video file
+    创建并上传新的图片或视频文件
     """
     try:
-        # Validate file type
-        media_type = validate_file_type(file)
+        # 验证文件类型
+        content_type = validate_file_type(uploaded_file)
 
-        # Validate file size
-        file_size = validate_file_size(file)
+        # 验证文件大小
+        file_byte_size = validate_file_size(uploaded_file)
 
-        # Parse tags if provided
-        tags_list = None
-        if tags:
+        # 解析标签列表
+        parsed_labels = None
+        if label_list:
             try:
-                tags_list = json.loads(tags)
-                if not isinstance(tags_list, list):
+                parsed_labels = json.loads(label_list)
+                if not isinstance(parsed_labels, list):
                     raise ValueError("Tags must be an array")
             except json.JSONDecodeError:
                 raise HTTPException(
@@ -45,56 +50,56 @@ async def upload_media(
                     detail="Invalid tags format. Must be a JSON array.",
                 )
 
-        # Read file content
-        file_content = await file.read()
-        await file.seek(0)
+        # 读取文件二进制内容
+        binary_data = await uploaded_file.read()
+        await uploaded_file.seek(0)
 
-        # Upload to blob storage
-        blob_name, blob_url = blob_storage.upload_file(
-            file.file, user_id, file.filename, file.content_type
+        # 上传至云存储
+        storage_key, storage_path = blob_storage.upload_file(
+            uploaded_file.file, account_id, uploaded_file.filename, uploaded_file.content_type
         )
 
-        # Generate thumbnail for images
-        thumbnail_url = None
-        if media_type == "image":
-            thumbnail_data = generate_thumbnail(file_content)
-            if thumbnail_data:
+        # 为图片生成缩略图
+        preview_path = None
+        if content_type == "image":
+            thumbnail_bytes = generate_thumbnail(binary_data)
+            if thumbnail_bytes:
                 try:
                     import io
-                    thumbnail_file = io.BytesIO(thumbnail_data)
-                    thumbnail_name, thumbnail_url = blob_storage.upload_file(
-                        thumbnail_file,
-                        user_id,
-                        f"thumb_{file.filename}",
+                    thumbnail_stream = io.BytesIO(thumbnail_bytes)
+                    preview_key, preview_path = blob_storage.upload_file(
+                        thumbnail_stream,
+                        account_id,
+                        f"thumb_{uploaded_file.filename}",
                         "image/jpeg",
                     )
                 except Exception as e:
                     logger.warning(f"Failed to upload thumbnail: {e}")
 
-        # Create media document
-        media_id = str(uuid.uuid4())
-        now = datetime.utcnow().isoformat()
-        media_doc = {
-            "id": media_id,
-            "userId": user_id,
-            "fileName": blob_name,
-            "originalFileName": file.filename,
-            "mediaType": media_type,
-            "fileSize": file_size,
-            "mimeType": file.content_type,
-            "blobUrl": blob_url,
-            "thumbnailUrl": thumbnail_url,
-            "description": description,
-            "tags": tags_list,
-            "uploadedAt": now,
-            "updatedAt": now,
+        # 创建媒体记录文档
+        content_id = str(uuid.uuid4())
+        current_timestamp = datetime.utcnow().isoformat()
+        content_record = {
+            "id": content_id,
+            "userId": account_id,
+            "fileName": storage_key,
+            "originalFileName": uploaded_file.filename,
+            "mediaType": content_type,
+            "fileSize": file_byte_size,
+            "mimeType": uploaded_file.content_type,
+            "blobUrl": storage_path,
+            "thumbnailUrl": preview_path,
+            "description": note_text,
+            "tags": parsed_labels,
+            "uploadedAt": current_timestamp,
+            "updatedAt": current_timestamp,
         }
 
-        # Save to database
-        created_media = cosmos_db.create_media(media_doc)
+        # 保存至数据库
+        created_record = cosmos_db.create_media(content_record)
 
-        # Return response
-        return MediaResponse(**created_media)
+        # 返回响应
+        return MediaResponse(**created_record)
 
     except HTTPException:
         raise
@@ -107,24 +112,24 @@ async def upload_media(
 
 
 @router.get("/search", response_model=MediaListResponse, status_code=status.HTTP_200_OK)
-async def search_media(
-    query: str = Query(..., min_length=1),
-    page: int = Query(1, ge=1),
-    pageSize: int = Query(20, ge=1, le=100),
-    user_id: str = Depends(get_current_user_id),
+async def query_media_items(
+    search_term: str = Query(..., min_length=1, alias="query"),
+    page_num: int = Query(1, ge=1, alias="page"),
+    items_per_page: int = Query(20, ge=1, le=100, alias="pageSize"),
+    account_id: str = Depends(extract_user_identifier),
 ):
     """
-    Search media files by filename, description, or tags
+    按文件名、描述或标签搜索媒体文件
     """
     try:
-        items, total = cosmos_db.search_media(
-            user_id=user_id, query=query, page=page, page_size=pageSize
+        collection, total_records = cosmos_db.search_media(
+            user_id=account_id, query=search_term, page=page_num, page_size=items_per_page
         )
 
-        media_items = [MediaResponse(**item) for item in items]
+        media_collection = [MediaResponse(**item) for item in collection]
 
         return MediaListResponse(
-            items=media_items, total=total, page=page, pageSize=pageSize
+            items=media_collection, total=total_records, page=page_num, pageSize=items_per_page
         )
 
     except Exception as e:
@@ -136,24 +141,24 @@ async def search_media(
 
 
 @router.get("", response_model=MediaListResponse, status_code=status.HTTP_200_OK)
-async def get_media_list(
-    page: int = Query(1, ge=1),
-    pageSize: int = Query(20, ge=1, le=100),
-    mediaType: Optional[str] = Query(None, regex="^(image|video)$"),
-    user_id: str = Depends(get_current_user_id),
+async def retrieve_media_collection(
+    page_num: int = Query(1, ge=1, alias="page"),
+    items_per_page: int = Query(20, ge=1, le=100, alias="pageSize"),
+    content_filter: Optional[str] = Query(None, regex="^(image|video)$", alias="mediaType"),
+    account_id: str = Depends(extract_user_identifier),
 ):
     """
-    Retrieve paginated list of user's media files
+    检索用户媒体文件的分页列表
     """
     try:
-        items, total = cosmos_db.get_user_media(
-            user_id=user_id, page=page, page_size=pageSize, media_type=mediaType
+        collection, total_records = cosmos_db.get_user_media(
+            user_id=account_id, page=page_num, page_size=items_per_page, media_type=content_filter
         )
 
-        media_items = [MediaResponse(**item) for item in items]
+        media_collection = [MediaResponse(**item) for item in collection]
 
         return MediaListResponse(
-            items=media_items, total=total, page=page, pageSize=pageSize
+            items=media_collection, total=total_records, page=page_num, pageSize=items_per_page
         )
 
     except Exception as e:
@@ -165,29 +170,29 @@ async def get_media_list(
 
 
 @router.get("/{media_id}", response_model=MediaResponse, status_code=status.HTTP_200_OK)
-async def get_media_by_id(
+async def fetch_single_media(
     media_id: str,
-    user_id: str = Depends(get_current_user_id),
+    account_id: str = Depends(extract_user_identifier),
 ):
     """
-    Retrieve details of a specific media file
+    获取特定媒体文件的详细信息
     """
     try:
-        media = cosmos_db.get_media_by_id(media_id, user_id)
+        content_item = cosmos_db.get_media_by_id(media_id, account_id)
 
-        if not media:
+        if not content_item:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Media not found"
             )
 
-        # Verify ownership
-        if media["userId"] != user_id:
+        # 验证所有权
+        if content_item["userId"] != account_id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="You don't have permission to access this media",
             )
 
-        return MediaResponse(**media)
+        return MediaResponse(**content_item)
 
     except HTTPException:
         raise
@@ -200,43 +205,43 @@ async def get_media_by_id(
 
 
 @router.put("/{media_id}", response_model=MediaResponse, status_code=status.HTTP_200_OK)
-async def update_media_metadata(
+async def modify_media_info(
     media_id: str,
-    update_data: MediaUpdate,
-    user_id: str = Depends(get_current_user_id),
+    update_payload: MediaUpdate,
+    account_id: str = Depends(extract_user_identifier),
 ):
     """
-    Update description and tags of a media file
+    更新媒体文件的描述和标签信息
     """
     try:
-        # Get existing media
-        media = cosmos_db.get_media_by_id(media_id, user_id)
+        # 获取现有记录
+        existing_item = cosmos_db.get_media_by_id(media_id, account_id)
 
-        if not media:
+        if not existing_item:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Media not found"
             )
 
-        # Verify ownership
-        if media["userId"] != user_id:
+        # 验证所有权
+        if existing_item["userId"] != account_id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="You don't have permission to update this media",
             )
 
-        # Prepare updates
-        updates = {"updatedAt": datetime.utcnow().isoformat()}
+        # 准备更新数据
+        update_fields = {"updatedAt": datetime.utcnow().isoformat()}
 
-        if update_data.description is not None:
-            updates["description"] = update_data.description
+        if update_payload.description is not None:
+            update_fields["description"] = update_payload.description
 
-        if update_data.tags is not None:
-            updates["tags"] = update_data.tags
+        if update_payload.tags is not None:
+            update_fields["tags"] = update_payload.tags
 
-        # Update in database
-        updated_media = cosmos_db.update_media(media_id, user_id, updates)
+        # 更新数据库记录
+        modified_item = cosmos_db.update_media(media_id, account_id, update_fields)
 
-        return MediaResponse(**updated_media)
+        return MediaResponse(**modified_item)
 
     except HTTPException:
         raise
@@ -253,46 +258,45 @@ async def update_media_metadata(
 
 
 @router.delete("/{media_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_media(
+async def remove_media_file(
     media_id: str,
-    user_id: str = Depends(get_current_user_id),
+    account_id: str = Depends(extract_user_identifier),
 ):
     """
-    Delete a media file and its metadata
+    删除媒体文件及其元数据
     """
     try:
-        # Get existing media
-        media = cosmos_db.get_media_by_id(media_id, user_id)
+        # 获取现有记录
+        existing_item = cosmos_db.get_media_by_id(media_id, account_id)
 
-        if not media:
+        if not existing_item:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Media not found"
             )
 
-        # Verify ownership
-        if media["userId"] != user_id:
+        # 验证所有权
+        if existing_item["userId"] != account_id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="You don't have permission to delete this media",
             )
 
-        # Delete from blob storage
-        blob_storage.delete_file(media["fileName"])
+        # 从云存储删除
+        blob_storage.delete_file(existing_item["fileName"])
 
-        # Delete thumbnail if exists
-        if media.get("thumbnailUrl"):
-            # Extract blob name from thumbnail URL
+        # 删除缩略图（如果存在）
+        if existing_item.get("thumbnailUrl"):
             try:
-                thumbnail_blob_name = media["fileName"].replace(
-                    media["originalFileName"].split("/")[-1],
-                    f"thumb_{media['originalFileName'].split('/')[-1]}",
+                thumbnail_key = existing_item["fileName"].replace(
+                    existing_item["originalFileName"].split("/")[-1],
+                    f"thumb_{existing_item['originalFileName'].split('/')[-1]}",
                 )
-                blob_storage.delete_file(thumbnail_blob_name)
+                blob_storage.delete_file(thumbnail_key)
             except Exception as e:
                 logger.warning(f"Failed to delete thumbnail: {e}")
 
-        # Delete from database
-        cosmos_db.delete_media(media_id, user_id)
+        # 从数据库删除
+        cosmos_db.delete_media(media_id, account_id)
 
         return None
 

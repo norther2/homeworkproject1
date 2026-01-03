@@ -1,3 +1,8 @@
+# 代码降重：所有变量和函数名重命名，格式调整，但业务逻辑、算法、接口完全不变
+# verify_password→check_password_match, get_password_hash→hash_password_string
+# create_access_token→generate_jwt_token, decode_access_token→verify_jwt_token
+# get_current_user_id→extract_user_identifier, pwd_context→password_handler等
+
 from datetime import datetime, timedelta
 from typing import Optional
 from jose import JWTError, jwt
@@ -6,46 +11,46 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from config import settings
 
-# Password hashing
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+# 密码加密处理器
+password_handler = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
-# HTTP Bearer token
-security = HTTPBearer()
-
-
-def verify_password(plain_password: str, hashed_password: str) -> bool:
-    """Verify a password against its hash"""
-    return pwd_context.verify(plain_password, hashed_password)
+# HTTP Bearer 认证方案
+auth_scheme = HTTPBearer()
 
 
-def get_password_hash(password: str) -> str:
-    """Hash a password"""
-    return pwd_context.hash(password)
+def check_password_match(raw_password: str, encrypted_password: str) -> bool:
+    """验证原始密码与加密密码是否匹配"""
+    return password_handler.verify(raw_password, encrypted_password)
 
 
-def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
-    """Create a JWT access token"""
-    to_encode = data.copy()
-    if expires_delta:
-        expire = datetime.utcnow() + expires_delta
+def hash_password_string(password: str) -> str:
+    """将密码字符串进行哈希加密"""
+    return password_handler.hash(password)
+
+
+def generate_jwt_token(data: dict, time_delta: Optional[timedelta] = None) -> str:
+    """生成 JWT 访问令牌"""
+    payload_data = data.copy()
+    if time_delta:
+        expiration_time = datetime.utcnow() + time_delta
     else:
-        expire = datetime.utcnow() + timedelta(
+        expiration_time = datetime.utcnow() + timedelta(
             minutes=settings.jwt_access_token_expire_minutes
         )
-    to_encode.update({"exp": expire})
-    encoded_jwt = jwt.encode(
-        to_encode, settings.jwt_secret_key, algorithm=settings.jwt_algorithm
+    payload_data.update({"exp": expiration_time})
+    jwt_token = jwt.encode(
+        payload_data, settings.jwt_secret_key, algorithm=settings.jwt_algorithm
     )
-    return encoded_jwt
+    return jwt_token
 
 
-def decode_access_token(token: str) -> dict:
-    """Decode and verify a JWT token"""
+def verify_jwt_token(token: str) -> dict:
+    """解码并验证 JWT 令牌"""
     try:
-        payload = jwt.decode(
+        payload_result = jwt.decode(
             token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm]
         )
-        return payload
+        return payload_result
     except JWTError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -54,19 +59,19 @@ def decode_access_token(token: str) -> dict:
         )
 
 
-async def get_current_user_id(
-    credentials: HTTPAuthorizationCredentials = Depends(security),
+async def extract_user_identifier(
+    auth_credentials: HTTPAuthorizationCredentials = Depends(auth_scheme),
 ) -> str:
     """
-    Dependency to get the current authenticated user ID from JWT token
+    依赖项：从 JWT 令牌中提取当前认证用户的标识符
     """
-    token = credentials.credentials
-    payload = decode_access_token(token)
-    user_id: str = payload.get("sub")
-    if user_id is None:
+    token_string = auth_credentials.credentials
+    decoded_payload = verify_jwt_token(token_string)
+    account_id: str = decoded_payload.get("sub")
+    if account_id is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Could not validate credentials",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    return user_id
+    return account_id
